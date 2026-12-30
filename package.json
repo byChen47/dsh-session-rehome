@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-rehome",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Move a DeepSeek Harness conversation into another workspace in place: its log is relocated and its header cwd rewritten, so the session keeps its id, history, title and archive state — and the files that conversation changed can travel with it. The running turn is never touched — a session that is mid-turn is refused instead.",
   "type": "module",
   "license": "MIT",

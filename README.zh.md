@@ -130,6 +130,10 @@ DSH 0.4 把三件事分开了：
   只改已落盘的日志，下次打开时投影读到的就是新 header 和新环境。
 - **改写 cwd 后重建注册表头部索引**。插件用 `replaceHeaderIndex(listStoredHeaders())` 刷新
   列表和后续归属操作用的缓存。（0.4 的 `attachSession` 本身已经不再校验 cwd。）
+- **直接使用 WebServer 已经认证好的 Peer**。路由以 `auth: 'required'` 注册；0.4 的处理函数第三个
+  参数就是已认证的 Peer，插件检查 `principal.kind === 'owner'`。**不要**再调用
+  `ctx.connection.admit(request)`——它会访问关联服务 `connection:authentication`，调用方没有额外
+  inject 时直接抛错，三个端点都会变成 500。
 
 ### 落盘是一个三步改名，不是一次 rename
 
@@ -167,14 +171,15 @@ DSH 0.4 把三件事分开了：
 npm test    # rehome + files + environment + move
 ```
 
-四个套件共 108 项检查，全部现场合成数据、不碰任何真实会话或工作区：
+四个套件共 116 项检查，全部现场合成数据、不碰任何真实会话或工作区：
 
 - `rehome.test.mjs`（27 项）：帧结构、字节守恒、header 封闭键集与键序、目录名与
   `projectKey(cwd)` 的一致性，以及各种拒绝条件；
 - `files.test.mjs`（30 项）：路径越界（`..`、绝对路径、符号链接）、文件缺失、**不覆盖**目标已有
   文件、`copy` 保留源文件、`move` 只在复制落盘后才删源、嵌套目标目录、目录被跳过；
-- `environment.test.mjs`（24 项）：从默认环境解析 0.4 工作区目录、只改写 `environment/change`
-  事件、保留无关帧/字段，以及无事可做时保持逐字节不变；
+- `environment.test.mjs`（32 项）：从默认环境解析 0.4 工作区目录、只改写 `environment/change`
+  事件、保留无关帧/字段、无事可做时保持逐字节不变，以及路由直接使用 WebServer 传入的 Peer、
+  不再次调用 `connection.admit`；
 - `move.test.mjs`（27 项）：用真实临时日志 + 假 Host 跑完整 `moveSession` —— 日志搬迁、归属
   互换、环境改写/追加、`drainLive` 顺序、attach-only 分支，以及拒绝没有可用目录的目标工作区。
 

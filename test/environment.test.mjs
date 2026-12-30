@@ -1,5 +1,6 @@
 /**
- * 0.4 兼容性的自测：workspace 环境解析、日志里的 environment/change 改写。
+ * 0.4 兼容性的自测：workspace 环境解析、日志里的 environment/change 改写，
+ * 以及路由直接使用 WebServer 认证后传入的 peer（不再二次 admit）。
  *
  *   node test/environment.test.mjs
  *
@@ -9,7 +10,7 @@ import zlib from 'node:zlib'
 
 const here = new URL('../index.js', import.meta.url)
 const { internals } = await import(here.href)
-const { rewriteLogPaths, workspaceDirectory, workspaceEnvironmentId, describeEnvironmentSync } = internals
+const { rewriteLogPaths, workspaceDirectory, workspaceEnvironmentId, describeEnvironmentSync, admitOwner, serveWorkspaces } = internals
 
 const results = []
 const check = (name, ok, detail = '') => {
@@ -103,6 +104,41 @@ const summary = describeEnvironmentSync(NEW_ENV, { paths: { environments: 2, env
 check('environment summary reports the event counts and append', summary.workspaceEnvironmentId === NEW_ENV && summary.recordedEvents === 2 && summary.changedEvents === 1 && summary.appended === true && summary.eventSeq === 7)
 const failed = describeEnvironmentSync(NEW_ENV, { paths: { environments: 2, environmentChanged: 2 }, appended: false, appendError: 'read-only' })
 check('environment summary surfaces an append failure', failed.appended === false && failed.appendError === 'read-only' && failed.eventSeq === undefined)
+
+// ---- 0.4 WebServer 已经认证并传入 peer：路由不得再调用 connection.admit ----
+const captureResponse = () => ({
+  statusCode: 0,
+  headers: {},
+  body: '',
+  setHeader(name, value) { this.headers[name.toLowerCase()] = value },
+  end(text) { this.body = String(text) },
+})
+const ownerPeer = { principal: { kind: 'owner' } }
+const getRequest = { method: 'GET', headers: {} }
+
+let response = captureResponse()
+check('a WebServer-admitted owner peer passes without injecting connection:authentication', admitOwner({}, getRequest, response, 'GET', ownerPeer) === true && response.body === '')
+response = captureResponse()
+check('a non-owner peer is refused with 403', admitOwner({}, getRequest, response, 'GET', { principal: { kind: 'user' } }) === false && response.statusCode === 403)
+response = captureResponse()
+check('a handler call without a WebServer peer is refused with 401', admitOwner({}, getRequest, response, 'GET', undefined) === false && response.statusCode === 401)
+response = captureResponse()
+check('an owner POST with a JSON content type still passes', admitOwner({}, { method: 'POST', headers: { 'content-type': 'application/json; charset=utf-8' } }, response, 'POST', ownerPeer) === true)
+response = captureResponse()
+check('an owner POST with another content type is still refused with 415', admitOwner({}, { method: 'POST', headers: { 'content-type': 'text/plain' } }, response, 'POST', ownerPeer) === false && response.statusCode === 415)
+
+const listRegistry = {
+  environments: { mainDirectory: (id) => (id === 'env-live' ? envPath : undefined) },
+  list: () => [{ id: 'ws-1', title: 'gamma', defaultEnvironmentId: 'env-live', sessionIds: ['session-a'] }],
+}
+response = captureResponse()
+await serveWorkspaces({ workspaceRegistry: listRegistry }, getRequest, response, ownerPeer)
+const listed = JSON.parse(response.body)
+check('the workspace list route works from the WebServer peer alone', response.statusCode === 200 && listed.ok === true)
+check('the listed workspace carries its environment directory and session ids', listed.workspaces.length === 1 && listed.workspaces[0].path === envPath && listed.workspaces[0].environmentId === 'env-live' && listed.workspaces[0].sessionIds[0] === 'session-a', JSON.stringify(listed.workspaces))
+response = captureResponse()
+await serveWorkspaces({ workspaceRegistry: listRegistry }, getRequest, response, { principal: { kind: 'user' } })
+check('the workspace list route refuses a non-owner peer with 403', response.statusCode === 403 && JSON.parse(response.body).code === 'forbidden')
 
 const errors = results.filter((r) => !r.ok)
 console.log(`\n${results.length - errors.length}/${results.length} checks passed`)

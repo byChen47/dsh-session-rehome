@@ -46,7 +46,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 export const name = 'session-rehome'
 
 /** 需要的 Host 服务：没有声明 inject 就拿不到服务，路由会静默 404。 */
-export const inject = ['connection', 'webServer', 'workspaceRegistry', 'sessionPersistence']
+export const inject = ['webServer', 'workspaceRegistry', 'sessionPersistence']
 
 /** 浏览器半边 POST 的同源端点。 */
 const ENDPOINT = '/session-rehome/move'
@@ -1460,6 +1460,8 @@ export const internals = {
   workspaceEnvironmentId,
   workspaceDirectory,
   describeEnvironmentSync,
+  admitOwner,
+  serveWorkspaces,
   classifyFiles,
   applyFilePlan,
   extractFileTouches,
@@ -1526,21 +1528,24 @@ export function apply(ctx) {
     ctx.webServer.register({
       kind: 'exact',
       path: ENDPOINT,
-      handler: (request, response) => serveMove(ctx, request, response, log),
+      auth: 'required',
+      handler: (request, response, peer) => serveMove(ctx, request, response, peer, log),
     }),
   )
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'exact',
       path: WORKSPACES_ENDPOINT,
-      handler: (request, response) => serveWorkspaces(ctx, request, response),
+      auth: 'required',
+      handler: (request, response, peer) => serveWorkspaces(ctx, request, response, peer),
     }),
   )
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'exact',
       path: FILE_PLAN_ENDPOINT,
-      handler: (request, response) => serveFilePlan(ctx, request, response),
+      auth: 'required',
+      handler: (request, response, peer) => serveFilePlan(ctx, request, response, peer),
     }),
   )
   log('info', `mounted; client bundle: ${clientRowState(ctx)}; workspaceChanges: ${ctx.get?.('workspaceChanges') === undefined ? 'absent' : 'present'}`)
@@ -1552,13 +1557,13 @@ export function apply(ctx) {
  * 只回预览，什么都不改：真正执行在 `/move` 里，而且服务端会重新算一遍——客户端
  * 传回的清单不可信，路径必须由服务端从变更记录重新推导并做越界检查。
  */
-async function serveFilePlan(ctx, request, response) {
+async function serveFilePlan(ctx, request, response, peer) {
   try {
     if (request.method !== 'POST') {
       respond(response, 405, failure('method-not-allowed', '文件预览用 POST。'))
       return
     }
-    if (!admitOwner(ctx, request, response)) return
+    if (!admitOwner(ctx, request, response, 'POST', peer)) return
     let body
     try {
       body = await readJsonBody(request)
@@ -1623,13 +1628,13 @@ async function serveFilePlan(ctx, request, response) {
  * 提供、叫什么，都是别的包内部的事，换个构建就可能没有。多一个 GET 换来对话框
  * 自给自足，值。
  */
-async function serveWorkspaces(ctx, request, response) {
+async function serveWorkspaces(ctx, request, response, peer) {
   try {
     if (request.method !== 'GET') {
       respond(response, 405, failure('method-not-allowed', '工作区列表用 GET。'))
       return
     }
-    if (!admitOwner(ctx, request, response, 'GET')) return
+    if (!admitOwner(ctx, request, response, 'GET', peer)) return
     const registry = ctx.workspaceRegistry
     const workspaces = registry.list().map((workspace) => ({
       id: String(workspace.id),
@@ -1645,13 +1650,13 @@ async function serveWorkspaces(ctx, request, response) {
 }
 
 /** 回答一次搬迁请求。 */
-async function serveMove(ctx, request, response, log) {
+async function serveMove(ctx, request, response, peer, log) {
   try {
     if (request.method !== 'POST') {
       respond(response, 405, failure('method-not-allowed', '搬迁请求必须是 POST。'))
       return
     }
-    if (!admitOwner(ctx, request, response)) return
+    if (!admitOwner(ctx, request, response, 'POST', peer)) return
     let body
     try {
       body = await readJsonBody(request)
@@ -1686,20 +1691,23 @@ async function serveMove(ctx, request, response, log) {
 
 /**
  * 放行一次 owner 发起、同源的请求；拒绝时自己写好响应。
+ *
+ * 0.4 的 WebServer 已经在路由命中后完成认证，并把选定的 Peer 作为处理函数的
+ * 第三个参数传进来；这里直接检查它，不能再用 `ctx.connection.admit()` 二次认证
+ * ——那会访问关联服务 `connection:authentication`，需要额外的 inject，否则抛错。
  * @param {import('@deepseek-ai/cordis').Context} ctx Host 上下文。
  * @param {import('node:http').IncomingMessage} request
  * @param {import('node:http').ServerResponse} response
  * @param {'POST' | 'GET'} [method] 传 GET 时跳过 JSON content-type 检查。
+ * @param {{principal?: {kind?: string}} | undefined} [peer] WebServer 认证并传入的 Peer。
  * @returns {boolean} 是否继续处理。
  */
-function admitOwner(ctx, request, response, method = 'POST') {
-  const admission = ctx.connection.admit(request)
-  if ('rejection' in admission) {
-    const status = admission.rejection
-    respond(response, status, failure(status === 401 ? 'unauthorized' : 'forbidden', status === 401 ? '这个浏览器没有登录。' : '这个调用方不允许改会话。'))
+function admitOwner(_ctx, request, response, method = 'POST', peer) {
+  if (peer === undefined || peer === null) {
+    respond(response, 401, failure('unauthorized', '请求没有经过 Web 网关认证。'))
     return false
   }
-  if (admission.peer?.principal?.kind !== 'owner') {
+  if (peer.principal?.kind !== 'owner') {
     respond(response, 403, failure('forbidden', '只有 owner 能移动会话。'))
     return false
   }

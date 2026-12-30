@@ -147,6 +147,11 @@ These orderings cannot be swapped:
 - **Re-index headers after rewriting cwd.** The workspace registry's header cache is rebuilt with
   `replaceHeaderIndex(listStoredHeaders())` so listings and later membership operations see the new
   header. (0.4's `attachSession` itself no longer validates cwd.)
+- **Use the Peer the WebServer already admitted.** The routes are registered with `auth: 'required'`;
+  in 0.4 the handler receives the authenticated Peer as its third argument and checks
+  `principal.kind === 'owner'`. Do **not** call `ctx.connection.admit(request)` again: that reaches the
+  associated `connection:authentication` service and throws unless the caller injects it, which turned
+  every route into a 500. The same applies to all three endpoints.
 
 ### Publishing is a three-step rename, not a single `rename`
 
@@ -187,7 +192,7 @@ Same-origin, owner only. Failures are always `{"ok": false, "code": "...", "mess
 npm test    # rehome + files + environment + move
 ```
 
-108 assertions across four suites, all against synthetic data — no real session or workspace is
+116 assertions across four suites, all against synthetic data — no real session or workspace is
 touched:
 
 - `rehome.test.mjs` (27): frame structure, byte preservation, the header's closed key set and key
@@ -195,9 +200,10 @@ touched:
 - `files.test.mjs` (30): path containment (`..`, absolute, symlink), missing files, **no overwrite**
   of an existing target file, `copy` keeps the source, `move` deletes only after a durable copy,
   nested target directories, directories skipped;
-- `environment.test.mjs` (24): resolving a 0.4 workspace directory from its default environment,
+- `environment.test.mjs` (32): resolving a 0.4 workspace directory from its default environment,
   rewriting only `environment/change` events, preserving unrelated frames/fields and byte identity
-  when nothing changes;
+  when nothing changes, plus route admission from the WebServer-provided Peer without a second
+  `connection.admit` call;
 - `move.test.mjs` (27): the full `moveSession` orchestration against real temporary logs and a fake
   Host — log relocation, ownership swap, environment rewrite/append, `drainLive` ordering, the
   attach-only branch, and refusing a target with no resolvable directory.
