@@ -10,10 +10,11 @@
  *   4. 如果这条会话此刻正被 Host 持有（`ctx.sessions` 里有它，或有写句柄），
  *      同时改写内存里的 `header.cwd` 与写句柄的 header，让它之后继续往新位置写。
  *
- * 为什么必须这么麻烦：DSH 里"会话属于哪个工作区"不是一张可以随意改的表，而是
- * `realpath(header.cwd) === workspace.path` 现算出来的（`Workspace.candidateMatches`），
- * 日志目录名也是从 `header.cwd` 现推的（`projectKey`）。所以搬会话 = 搬文件 + 改 header，
- * 两件事必须同时成立。
+ * 为什么必须这么麻烦：DSH 0.4 起，工作区的目录在它的默认环境里
+ * （`environments[defaultEnvironmentId].resources[0].path`），归属则记在工作区自己的
+ * `sessionIds` 里；但日志目录名仍是从 `header.cwd` 现推的（`projectKey`），并且
+ * 0.4 的会话还会用 `environment/change` 记着自己跟随哪个环境。所以搬会话 = 搬文件 +
+ * 改 header + 换工作区记账 + 换跟随的环境，几件事必须一致。
  *
  * 硬边界：**正在跑一轮的会话一律拒绝**。那一轮随时可能 append，搬家窗口里挪目录会让
  * 事件写到一个不存在的路径。
@@ -369,19 +370,77 @@ function locateSessionDirs(root, sessionId, storedCwd) {
  * @param {Buffer} buffer 会话日志。
  * @param {Array<[string, string]>} pairs 字面量替换对（已经按 JSON 转义处理过）。
  * @param {boolean} compressed 是否 zstd 帧日志。
- * @returns {{buffer: Buffer, frames: number, changed: number}}
+ * @param {string} [environmentId] 0.4 起：若日志记录了会话跟随的环境，把 `environment/change`
+ *   的 `data.id` 一并改写为这个环境。旧版本日志里没有这种事件，自然一个字节都不动。
+ * @returns {{buffer: Buffer, frames: number, changed: number, environments: number, environmentChanged: number, lastEnvironmentId: string | null}}
  */
-function rewriteLogPaths(buffer, pairs, compressed) {
-  if (!Array.isArray(pairs) || pairs.length === 0) return { buffer, frames: 0, changed: 0 }
-  if (compressed !== true) {
-    let text = buffer.toString('utf8')
-    for (const [needle, replacement] of pairs) text = text.split(needle).join(replacement)
-    return { buffer: Buffer.from(text, 'utf8'), frames: 0, changed: pairs.length }
+function rewriteLogPaths(buffer, pairs, compressed, environmentId) {
+  const replacements = Array.isArray(pairs) ? pairs : []
+  const retargetEnvironment = typeof environmentId === 'string' && environmentId !== ''
+  const empty = { buffer, frames: 0, changed: 0, environments: 0, environmentChanged: 0, lastEnvironmentId: null }
+  if (replacements.length === 0 && !retargetEnvironment) return empty
+
+  /**
+   * 改写一段明文：先做路径字面量替换，再结构化地看 `environment/change` 事件。
+   * 只有确实含该事件的帧才需要逐行解析；其余帧仍走原来的字节级替换。
+   */
+  const rewriteText = (text) => {
+    let next = text
+    for (const [needle, replacement] of replacements) {
+      if (next.includes(needle)) next = next.split(needle).join(replacement)
+    }
+    let environments = 0
+    let environmentChanged = 0
+    let lastEnvironmentId = null
+    if (retargetEnvironment && next.includes('"environment/change"')) {
+      const lines = next.split('\n')
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index]
+        if (!line.includes('"environment/change"')) continue
+        let event
+        try {
+          event = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (event?.type !== 'environment/change' || event.data === null || typeof event.data !== 'object' || Array.isArray(event.data)) continue
+        environments++
+        lastEnvironmentId = typeof event.data.id === 'string' ? event.data.id : null
+        if (event.data.id !== environmentId) {
+          event.data.id = environmentId
+          lines[index] = JSON.stringify(event)
+          environmentChanged++
+        }
+      }
+      if (environmentChanged > 0) next = lines.join('\n')
+    }
+    return { next, environments, environmentChanged, lastEnvironmentId }
   }
+
+  if (compressed !== true) {
+    const result = rewriteText(buffer.toString('utf8'))
+    if (result.next === buffer.toString('utf8')) {
+      return { ...empty, frames: 0, changed: 0, environments: result.environments, lastEnvironmentId: result.lastEnvironmentId }
+    }
+    return {
+      buffer: Buffer.from(result.next, 'utf8'),
+      frames: 0,
+      changed: replacements.length + result.environmentChanged,
+      environments: result.environments,
+      environmentChanged: result.environmentChanged,
+      lastEnvironmentId: result.lastEnvironmentId,
+    }
+  }
+
   const scan = scanZstdFrames(buffer)
-  if (scan.incomplete || scan.frames.length === 0) return { buffer, frames: 0, changed: 0 }
+  if (scan.incomplete || scan.frames.length === 0) {
+    return { ...empty, frames: scan.frames.length, lastEnvironmentId: null }
+  }
   const parts = []
   let changed = 0
+  let environments = 0
+  let environmentChanged = 0
+  let lastEnvironmentId = null
   for (const frame of scan.frames) {
     const slice = buffer.subarray(frame.start, frame.end)
     let text
@@ -391,18 +450,25 @@ function rewriteLogPaths(buffer, pairs, compressed) {
       parts.push(slice)
       continue
     }
-    let next = text
-    for (const [needle, replacement] of pairs) {
-      if (next.includes(needle)) next = next.split(needle).join(replacement)
-    }
-    if (next === text) {
+    const result = rewriteText(text)
+    environments += result.environments
+    environmentChanged += result.environmentChanged
+    if (typeof result.lastEnvironmentId === 'string') lastEnvironmentId = result.lastEnvironmentId
+    if (result.next === text) {
       parts.push(slice)
       continue
     }
     changed++
-    parts.push(zlib.zstdCompressSync(Buffer.from(next, 'utf8'), CHECKSUM_OPTIONS))
+    parts.push(zlib.zstdCompressSync(Buffer.from(result.next, 'utf8'), CHECKSUM_OPTIONS))
   }
-  return { buffer: Buffer.concat(parts), frames: scan.frames.length, changed }
+  return {
+    buffer: changed === 0 ? buffer : Buffer.concat(parts),
+    frames: scan.frames.length,
+    changed,
+    environments,
+    environmentChanged,
+    lastEnvironmentId,
+  }
 }
 
 /** 把 Windows 路径转成它在 JSON 文本里的样子（反斜杠翻倍）。 */
@@ -562,9 +628,10 @@ function applyRelocate(plan) {
  * @param {string} fromCwd 旧工作区目录。
  * @param {string} toCwd 新工作区目录。
  * @param {Array<{path: string}>} applied 已搬/已复制的文件（相对路径，正斜杠分隔）。
+ * @param {string} [environmentId] 0.4 起会话跟随的目标环境 id；给了就同步 `environment/change`。
  * @returns {object} 改写报告。
  */
-function rewriteSessionPaths(targetPath, generation, fromCwd, toCwd, applied) {
+function rewriteSessionPaths(targetPath, generation, fromCwd, toCwd, applied, environmentId) {
   const pairs = []
   for (const file of applied) {
     if (typeof file?.path !== 'string' || file.path === '') continue
@@ -580,15 +647,27 @@ function rewriteSessionPaths(targetPath, generation, fromCwd, toCwd, applied) {
     const oldFwd = oldAbs.split('\\').join('/')
     if (oldFwd !== oldAbs) pairs.push([oldFwd, newAbs.split('\\').join('/')])
   }
-  if (pairs.length === 0) return { ok: true, changed: 0, frames: 0 }
+  const retargetEnvironment = typeof environmentId === 'string' && environmentId !== ''
+  if (pairs.length === 0 && !retargetEnvironment) {
+    return { ok: true, changed: 0, frames: 0, environments: 0, environmentChanged: 0, lastEnvironmentId: null }
+  }
   let buffer
   try {
     buffer = readFileSync(targetPath)
   } catch (error) {
     return { ok: false, error: messageOf(error), changed: 0 }
   }
-  const result = rewriteLogPaths(buffer, pairs, generation.compressed)
-  if (result.changed === 0) return { ok: true, changed: 0, frames: result.frames }
+  const result = rewriteLogPaths(buffer, pairs, generation.compressed, environmentId)
+  if (result.changed === 0) {
+    return {
+      ok: true,
+      changed: 0,
+      frames: result.frames,
+      environments: result.environments,
+      environmentChanged: 0,
+      lastEnvironmentId: result.lastEnvironmentId,
+    }
+  }
   try {
     const tmp = targetPath + '.rehome-paths'
     writeDurable(tmp, result.buffer)
@@ -604,6 +683,9 @@ function rewriteSessionPaths(targetPath, generation, fromCwd, toCwd, applied) {
     changed: result.changed,
     frames: scan.frames.length,
     bytes: after.length,
+    environments: result.environments,
+    environmentChanged: result.environmentChanged,
+    lastEnvironmentId: result.lastEnvironmentId,
   }
 }
 
@@ -652,6 +734,96 @@ function redirectMemory(ctx, sessionId, cwd) {
   return outcome
 }
 
+/** 取正在 Host 里的 Session（只是查看也可能有这个对象；它不一定可写）。 */
+function liveSessionOf(ctx, sessionId) {
+  try {
+    return ctx.get?.('sessions')?.get?.(sessionId)
+  } catch {
+    return undefined
+  }
+}
+
+/** 0.4 的工作区记录用 defaultEnvironmentId 指环境；老记录才还有 path。 */
+function workspaceEnvironmentId(workspace) {
+  const id = workspace?.defaultEnvironmentId ?? workspace?.record?.defaultEnvironmentId
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+/**
+ * 目标工作区的默认目录。
+ *
+ * 0.4 把 `Workspace.path` 移进了环境表：`environments[defaultEnvironmentId].resources[0].path`。
+ * 通过注册表的 `environments.mainDirectory()` 读，兼容老版本记录上的 `path`。
+ */
+function workspaceDirectory(registry, workspace) {
+  const environmentId = workspaceEnvironmentId(workspace)
+  if (environmentId !== undefined && typeof registry?.environments?.mainDirectory === 'function') {
+    try {
+      const directory = registry.environments.mainDirectory(environmentId)
+      if (typeof directory === 'string' && directory !== '') return directory
+    } catch {
+      /* 环境解析不了时退回老字段；都没有就返回 undefined。 */
+    }
+  }
+  const legacy = workspace?.path ?? workspace?.record?.path
+  return typeof legacy === 'string' && legacy !== '' ? legacy : undefined
+}
+
+/**
+ * 把文件路径与"会话跟随的环境"一起写进日志，并把新环境记进活着的 Session。
+ *
+ * 冷会话只有磁盘日志，直接改写其中已有的 `environment/change`（一个都没有就留给
+ * 0.4 的 session-environment 在下一轮按新工作区的默认环境自动记录）。
+ * 活会话的内存日志不会因为改盘而变，所以再用官方的 `session.append()` 追加一条
+ * 指向目标环境的事件——最后一条生效，投影也会立即更新。
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx Host 上下文。
+ * @param {string} sessionId 会话 id。
+ * @param {string | undefined} environmentId 目标工作区的默认环境。
+ * @param {string} targetPath 目标位置的日志文件。
+ * @param {{compressed: boolean, name?: string}} generation 日志代际。
+ * @param {string} fromCwd 旧目录。
+ * @param {string} toCwd 新目录。
+ * @param {Array<{path: string}>} applied 已搬/已复制的文件。
+ * @returns {Promise<{paths: object, appended: boolean, eventSeq?: number | null, appendError?: string}>}
+ */
+async function syncFollowedEnvironment(ctx, sessionId, environmentId, targetPath, generation, fromCwd, toCwd, applied) {
+  const paths = rewriteSessionPaths(targetPath, generation, fromCwd, toCwd, applied, environmentId)
+  const outcome = { paths, appended: false }
+  const needsAppend = paths.ok === true
+    && typeof environmentId === 'string'
+    && environmentId !== ''
+    && paths.environments > 0
+    && paths.lastEnvironmentId !== environmentId
+  if (!needsAppend) return outcome
+  const live = liveSessionOf(ctx, sessionId)
+  if (live === undefined || live === null || typeof live.append !== 'function') {
+    outcome.appendError = 'session-not-live'
+    return outcome
+  }
+  try {
+    const event = live.append('environment/change', { id: environmentId })
+    outcome.appended = true
+    outcome.eventSeq = typeof event?.seq === 'number' ? event.seq : null
+  } catch (error) {
+    outcome.appendError = messageOf(error)
+  }
+  return outcome
+}
+
+/** 把环境同步结果压成报告里能看懂的一小段。 */
+function describeEnvironmentSync(environmentId, sync) {
+  const summary = {
+    workspaceEnvironmentId: environmentId ?? null,
+    recordedEvents: sync.paths?.environments ?? 0,
+    changedEvents: sync.paths?.environmentChanged ?? 0,
+    appended: sync.appended === true,
+  }
+  if (typeof sync.eventSeq === 'number') summary.eventSeq = sync.eventSeq
+  if (sync.appendError !== undefined) summary.appendError = sync.appendError
+  return summary
+}
+
 // ---------------------------------------------------------------------------
 // 业务
 // ---------------------------------------------------------------------------
@@ -670,13 +842,19 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
   const target = workspaces.find((workspace) => String(workspace.id) === workspaceId)
   if (target === undefined) throw new RelocateError(404, 'workspace-not-found', `找不到工作区 ${workspaceId}。`)
 
+  // 0.4：工作区不再带 path，目录在它的默认环境里。
+  const targetDir = workspaceDirectory(registry, target)
+  const targetEnvironmentId = workspaceEnvironmentId(target)
+  if (typeof targetDir !== 'string' || targetDir === '') {
+    throw new RelocateError(409, 'workspace-missing', `目标工作区「${String(target.title)}」没有可用的默认目录。`)
+  }
   let targetIsDir = false
   try {
-    targetIsDir = statSync(String(target.path)).isDirectory()
+    targetIsDir = statSync(targetDir).isDirectory()
   } catch {
     targetIsDir = false
   }
-  if (!targetIsDir) throw new RelocateError(409, 'workspace-missing', `目标工作区目录不存在：${String(target.path)}`)
+  if (!targetIsDir) throw new RelocateError(409, 'workspace-missing', `目标工作区目录不存在：${targetDir}`)
 
   const header = await readStoredHeader(persistence, sessionId)
   if (header === undefined) throw new RelocateError(404, 'session-not-found', `读不到会话 ${sessionId} 的头部。`)
@@ -691,7 +869,7 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
     throw new RelocateError(409, 'session-running', '这条会话正在跑一轮，等它结束后再搬。')
   }
 
-  const toCwd = String(target.path)
+  const toCwd = targetDir
   const fromCwd = header.cwd
   const report = {
     sessionId,
@@ -712,6 +890,31 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
     }
     await target.attachSession(sessionId)
     report.attachedTo = String(target.id)
+    // 目录没变，但工作区换了：0.4 的会话日志若记着旧工作区的环境，也要改跟目标环境，
+    // 否则它搬了归属却仍在旧工作区的环境目录里读写。
+    if (targetEnvironmentId !== undefined) {
+      try {
+        await flushWriter(persistence, sessionId)
+        const root = resolveRoot(persistence)
+        const dirs = locateSessionDirs(root, sessionId, fromCwd)
+        if (dirs.length === 1) {
+          const found = findGeneration(dirs[0])
+          if (found.error === undefined && found.all.length === 1) {
+            const logPath = join(dirs[0], found.selected.name)
+            const sync = await syncFollowedEnvironment(ctx, sessionId, targetEnvironmentId, logPath, found.selected, fromCwd, toCwd, [])
+            report.paths = sync.paths
+            report.environment = describeEnvironmentSync(targetEnvironmentId, sync)
+            if (sync.appendError !== undefined) log('warn', `environment: live event not appended: ${sync.appendError}`)
+          } else {
+            report.environment = { workspaceEnvironmentId: targetEnvironmentId, skipped: true, reason: found.error ?? 'multiple-generations' }
+          }
+        } else {
+          report.environment = { workspaceEnvironmentId: targetEnvironmentId, skipped: true, reason: dirs.length === 0 ? 'session-not-stored' : 'duplicate-log' }
+        }
+      } catch (error) {
+        report.environmentError = messageOf(error)
+      }
+    }
     report.ok = true
     return report
   }
@@ -729,11 +932,11 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
     throw new RelocateError(500, 'verify-failed', `日志已搬到 ${plan.targetPath}，但回读的 header 不是新 cwd：${JSON.stringify(storage.verifiedHeader)}`, { storage })
   }
 
-  // 内存态必须早于 attachSession：attachSession 会读"活着的"会话头去校验 cwd。
+  // 先改内存再挂归属，避免出现"已归入目标工作区、但内存里仍写着旧 cwd"的窗口。
   report.memory = redirectMemory(ctx, sessionId, toCwd)
 
-  // 注册表里缓存的是**旧** header（服务启动时索引一次，之后不重读磁盘），
-  // 不重建索引的话 attachSession 会拿旧 cwd 去校验、直接报 "its cwd resolves to <旧路径>"。
+  // 注册表缓存的是**旧** header；重建后列表与后续归属操作都看到新 cwd。
+  // （0.4 的 attachSession 本身已不再按 cwd 校验，但缓存仍需保持一致。）
   report.reindexed = await reindexHeaders(ctx)
 
   // 顺序很关键：**先 detach 再 attach**。反过来的话这个 id 会同时出现在两个工作区的
@@ -768,6 +971,7 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
 
   // 会话已经在新工作区了，再动文件。顺序不能反：先搬文件后搬会话的话，
   // 会话一旦搬失败，文件就已经离开源工作区了。
+  let shipped = []
   if (filePlan !== null) {
     report.files = applyFilePlan(filePlan, fileMode)
     report.files.skipped = filePlan.skipped
@@ -779,20 +983,38 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
 
     // 文件跟着走了，会话里记录的路径也要跟着走——否则卡片和引用仍指向旧工作区。
     // 范围包含"目标里本来就有、这次只是跳过"的文件：它们的引用同样应该指向新工作区。
-    const shipped = [
+    shipped = [
       ...report.files.applied,
       ...filePlan.skipped.filter((entry) => entry.reason === 'exists').map((entry) => ({ path: entry.path })),
     ]
-    if (shipped.length > 0) {
-      report.paths = rewriteSessionPaths(plan.targetPath, plan.generation, fromCwd, toCwd, shipped)
-      log('info', `paths: ${report.paths.changed} frame(s) rewritten over ${shipped.length} file(s) ${report.paths.ok === true ? '(ok)' : `(FAILED: ${report.paths.error ?? 'verify failed'})`}`)
-    }
   }
 
-  // 让 agent 之后的相对路径解析落到新工作区：官方入口会记一条 `working-directory/change`，
+  // 0.4：即使不搬文件，也要把会话跟随的环境换到目标工作区的默认环境。
+  const environmentSync = await syncFollowedEnvironment(ctx, sessionId, targetEnvironmentId, plan.targetPath, plan.generation, fromCwd, toCwd, shipped)
+  report.paths = environmentSync.paths
+  if (report.paths.changed > 0) {
+    log('info', `log: ${report.paths.changed} frame(s) rewritten over ${shipped.length} file(s), ${report.paths.environmentChanged} environment event(s) ${report.paths.ok === true ? '(ok)' : `(FAILED: ${report.paths.error ?? 'verify failed'})`}`)
+  }
+  report.environment = describeEnvironmentSync(targetEnvironmentId, environmentSync)
+  if (environmentSync.appended === true) {
+    log('info', `environment: session now follows ${String(targetEnvironmentId)} (event seq ${String(environmentSync.eventSeq ?? '?')})`)
+  } else if (environmentSync.appendError !== undefined) {
+    log('warn', `environment: stored log synced, but live event not appended (${environmentSync.appendError})`)
+  }
+
+  // 让 agent 之后的相对路径解析落到新工作区：官方入口会记一条 `workspace-root/change`，
   // 投影随之更新，下一轮的工具调用与提示词上下文都用新目录。
   report.workingDirectory = await setWorkingDirectory(ctx, sessionId, toCwd)
   log('info', `working directory: ${report.workingDirectory.applied === true ? 'set to ' + toCwd : 'not changed (' + report.workingDirectory.reason + ')'}`)
+
+  // 0.4 的会话事件先进入写句柄的缓冲；把刚追加的环境/目录事件刷到**新**文件里再返回。
+  try {
+    await flushWriter(persistence, sessionId)
+    report.drained = true
+  } catch (error) {
+    report.drainError = messageOf(error)
+    log('warn', `final drain failed: ${messageOf(error)}`)
+  }
 
   report.ok = true
   return report
@@ -803,8 +1025,8 @@ async function moveSession(ctx, sessionId, workspaceId, log = () => {}, fileMode
  *
  * 光改 `header.cwd` 不够：`workingDirectory` 是**会话投影**，在会话打开时由
  * `init: header.cwd` 算出来并存住；不改它的话，之后工具解析相对路径仍然落在旧目录。
- * 官方入口 `ctx.workingDirectory.set(agent, path)` 会提交一条
- * `working-directory/change` 事件，投影与提示词上下文一起更新，并且可回放。
+ * 官方入口 `ctx.workingDirectory.set(agent, path)` 在 0.4 会提交一条
+ * `workspace-root/change` 事件，投影与提示词上下文一起更新，并且可回放。
  *
  * @param {import('@deepseek-ai/cordis').Context} ctx Host 上下文。
  * @param {string} sessionId 会话 id。
@@ -869,7 +1091,17 @@ function agentRunning(ctx, sessionId) {
 async function flushWriter(persistence, sessionId) {
   const writers = persistence?.tracker?.writers
   const handle = writers instanceof Map ? writers.get(sessionId) : undefined
-  if (handle !== undefined && handle !== null && typeof handle.flush === 'function') {
+  if (handle === undefined || handle === null) return
+  // 0.4：活会话的 append 先由 `session/event` 路由进 handle.buffered（约 200ms 批量落盘），
+  // 而 `handle.flush()` 只物化 header，**不会**排空这些事件。先 drainLive 才不会丢最后几条。
+  if (typeof handle.drainLive === 'function') {
+    try {
+      await handle.drainLive()
+    } catch (error) {
+      throw new RelocateError(409, 'flush-failed', `会话还有没落盘的写入，刷新失败，为安全起见不搬：${messageOf(error)}`)
+    }
+  }
+  if (typeof handle.flush === 'function') {
     try {
       await handle.flush()
     } catch (error) {
@@ -1225,6 +1457,9 @@ export const internals = {
   rewriteLogPaths,
   planRelocate,
   applyRelocate,
+  workspaceEnvironmentId,
+  workspaceDirectory,
+  describeEnvironmentSync,
   classifyFiles,
   applyFilePlan,
   extractFileTouches,
@@ -1346,6 +1581,11 @@ async function serveFilePlan(ctx, request, response) {
       respond(response, 404, failure('workspace-not-found', `找不到工作区 ${workspaceId}。`))
       return
     }
+    const targetDir = workspaceDirectory(ctx.workspaceRegistry, target)
+    if (targetDir === undefined) {
+      respond(response, 409, failure('workspace-missing', `目标工作区「${String(target.title)}」没有可用的默认目录。`))
+      return
+    }
     const header = await readStoredHeader(ctx.sessionPersistence, sessionId)
     if (header === undefined) {
       respond(response, 404, failure('session-not-found', `读不到会话 ${sessionId} 的头部。`))
@@ -1355,13 +1595,13 @@ async function serveFilePlan(ctx, request, response) {
       respond(response, 409, failure('no-cwd', '这条会话的头部没有记录 cwd。'))
       return
     }
-    if (samePath(header.cwd, String(target.path))) {
+    if (samePath(header.cwd, targetDir)) {
       respond(response, 200, { ok: true, available: false, reason: 'already-there', files: [], skipped: [], totalBytes: 0 })
       return
     }
     const root = resolveRoot(ctx.sessionPersistence)
     const buffer = readSessionLogBuffer(root, sessionId, header.cwd)
-    const plan = planFileMigration(ctx, sessionId, String(target.path), header.cwd, buffer)
+    const plan = planFileMigration(ctx, sessionId, targetDir, header.cwd, buffer)
     respond(response, 200, {
       ok: true,
       available: plan.available,
@@ -1390,10 +1630,12 @@ async function serveWorkspaces(ctx, request, response) {
       return
     }
     if (!admitOwner(ctx, request, response, 'GET')) return
-    const workspaces = ctx.workspaceRegistry.list().map((workspace) => ({
+    const registry = ctx.workspaceRegistry
+    const workspaces = registry.list().map((workspace) => ({
       id: String(workspace.id),
       title: String(workspace.title),
-      path: String(workspace.path),
+      path: workspaceDirectory(registry, workspace) ?? '',
+      environmentId: workspaceEnvironmentId(workspace) ?? null,
       sessionIds: Array.isArray(workspace.sessionIds) ? workspace.sessionIds.map(String) : [],
     }))
     respond(response, 200, { ok: true, workspaces })

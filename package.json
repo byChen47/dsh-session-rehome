@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-rehome",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Move a DeepSeek Harness conversation into another workspace in place: its log is relocated and its header cwd rewritten, so the session keeps its id, history, title and archive state — and the files that conversation changed can travel with it. The running turn is never touched — a session that is mid-turn is refused instead.",
   "type": "module",
   "license": "MIT",
@@ -41,7 +41,7 @@
     "url": "https://github.com/byChen47/dsh-session-rehome/issues"
   },
   "scripts": {
-    "test": "node test/rehome.test.mjs && node test/files.test.mjs"
+    "test": "node test/rehome.test.mjs && node test/files.test.mjs && node test/environment.test.mjs && node test/move.test.mjs"
   },
   "dsh": {
     "bundle": {
@@ -64,8 +64,8 @@
     }
   },
   "engines": {
-    "node": ">=22.15",
-    "dsh": ">=0.2.1-rc.2 <0.3.0-0"
+    "node": "^24.22.3 || >=26.13.1",
+    "dsh": "^0.4.0-rc.2"
   },
   "publishConfig": {
     "access": "public"

@@ -6,9 +6,9 @@ state and the **session id** all stay the same. Nothing is copied and no new con
 Entry point: the **…** menu on a conversation row in the sidebar → **Move to another workspace…** →
 pick a target → move.
 
-> DSH cannot do this by itself: there is no API to change a session's workspace, because membership
-> is derived from the session log's header `cwd`. This plugin performs the real relocation — move the
-> log, rewrite the header `cwd`, update the workspace registry. See [How it works](#how-it-works).
+> DSH has no single API to move a conversation between workspaces. This plugin performs the real
+> relocation — move the log, rewrite the header `cwd`, switch the workspace accounting, and retarget
+> the saved environment the conversation follows. See [How it works](#how-it-works).
 
 中文说明见 [README.zh.md](README.zh.md) · one-line install: `dsh plugin --profile <profile> add dsh-session-rehome`
 
@@ -30,7 +30,7 @@ refresh the page so the menu item appears.
 2. Click **Move to another workspace…** — the dialog lists only the *other* workspaces;
 3. Pick one and confirm. The sidebar updates and the conversation appears under the target;
 4. Open it and keep chatting: its `cwd`, file-sandbox root and tool working directory are now the
-   new folder.
+   new folder, and the conversation follows the target workspace's saved environment (0.4).
 
 If you moved the conversation that is currently open on screen, **refresh the page once** before
 opening it again — the browser still holds the old copy.
@@ -75,9 +75,14 @@ After the files move, the plugin also does two things to the conversation itself
 
 - **rewrites the paths recorded inside the conversation** — but only for the files that actually moved or
   were copied, so a skipped file keeps its old (still true) path;
-- **switches the session's working directory** through the supported `working-directory` event, so later
-  work lands in the new folder instead of the old one. Only an already-running agent has a directory to
-  switch; a conversation that is merely open picks the new one up when it is next materialized.
+- **switches the session's working directory** through the supported `workspace-root/change` event (0.4;
+  older builds called it `working-directory/change`), so later work lands in the new folder instead of
+  the old one. Only an already-running agent has a directory to switch; a conversation that is merely
+  open picks the new one up when it is next materialized;
+- **retargets the saved environment** a 0.4 conversation follows: an existing `environment/change` event
+  is rewritten to the target workspace's `defaultEnvironmentId`, and a live session receives a new
+  event through `session.append()`. A conversation that has never recorded an environment is left
+  alone — DSH records the target workspace's default environment when it starts its next turn.
 
 The conversation on screen still holds its in-memory copy of the old history: **reopen it** (or refresh
 the page) to see the rewritten paths. The next turn's tool calls already use the new directory.
@@ -102,30 +107,46 @@ exists. This is the central trade-off against plugins that move running conversa
 
 ## How it works
 
-In DSH, which workspace a session belongs to is **computed** from the session log's header `cwd`
-(`Workspace.candidateMatches` compares `realpath(header.cwd)` with the workspace path), and the log's
-directory name is derived from the same string (`projectKey`). A relocation therefore has to do all
-three of these:
+DSH 0.4 separates three different things:
+
+- a workspace's **main directory** lives in its default environment
+  (`environments[defaultEnvironmentId].resources[0].path`); the workspace record has no `path`;
+- workspace **membership is explicit accounting** in `workspace.sessionIds`, changed through
+  `attachSession()` / `detachSession()` — it no longer follows header `cwd`;
+- the **conversation log's directory** is still derived from `header.cwd` (`projectKey`), and the
+  session records the **environment it follows** as `environment/change`.
+
+A relocation therefore does all of these:
 
 1. move the log from `<sessions root>/<projectKey(old cwd)>/<session id>/` to
    `<sessions root>/<projectKey(new cwd)>/<session id>/`;
 2. rewrite the header `cwd` in the first frame — **only that frame is re-compressed; every event
    frame after it stays byte-for-byte identical**;
-3. `attachSession` on the target workspace and `detachSession` on the source.
+3. rewrite recorded file paths and any `environment/change` event (the event's other fields and
+   unrelated frames stay byte-identical), and append the target environment to a live session;
+4. `attachSession` on the target workspace and `detachSession` on the source;
+5. update a live agent's working directory through `ctx.workingDirectory.set(agent, path)`.
 
 If the session is currently resident (`ctx.sessions` has it, or it holds an open write handle), the
 in-memory `header.cwd` and the write handle's header are updated too, so later writes land in the new
 place.
 
-Three orderings cannot be swapped — each was found the hard way:
+These orderings cannot be swapped:
 
-- **Re-index the registry's header cache before attaching.** The registry indexes headers once at
-  startup; without a re-index `attachSession` validates against the cached old `cwd` and refuses with
-  `its cwd resolves to <old path>`.
+- **Drain and flush the write handle before moving files.** In 0.4 a live session's appended events are
+  routed into `handle.buffered` with a short batch timer; `handle.flush()` only materializes the
+  header and does **not** drain that buffer. The plugin calls `handle.drainLive()` first, then moves
+  the log and flushes again at the end so the new environment/working-directory events land in the
+  new file.
 - **Detach before attaching.** Otherwise the id is accounted by both workspaces at once and
   `validateStoredState` throws `accounted by both` on the next start — **the whole app fails to boot**.
-- **Flush the write handle before moving files.** A buffered batch that lands after the move follows
-  the deleted inode and is lost.
+- **Rewrite the stored log before appending live events.** Raw log rewriting does not change event
+  counts; code then appends `environment/change` and `workspace-root/change` as new events. Cold
+  sessions (no live Session/agent) only get their stored log rewritten; their projections read the
+  new header and environment on next open.
+- **Re-index headers after rewriting cwd.** The workspace registry's header cache is rebuilt with
+  `replaceHeaderIndex(listStoredHeaders())` so listings and later membership operations see the new
+  header. (0.4's `attachSession` itself no longer validates cwd.)
 
 ### Publishing is a three-step rename, not a single `rename`
 
@@ -156,24 +177,30 @@ Same-origin, owner only. Failures are always `{"ok": false, "code": "...", "mess
 
 | Endpoint | Method | Body | Result |
 |---|---|---|---|
-| `/session-rehome/workspaces` | GET | — | `{ ok, workspaces: [{ id, title, path, sessionIds }] }` |
+| `/session-rehome/workspaces` | GET | — | `{ ok, workspaces: [{ id, title, path, environmentId, sessionIds }] }` (`path` is the main directory of the default environment) |
 | `/session-rehome/move` | POST | `{ sessionId, workspaceId, files?: "none" \| "copy" \| "move" }` | `{ ok, sessionId, from, to, workspace, storage, memory, files, ... }` |
 | `/session-rehome/file-plan` | POST | `{ sessionId, workspaceId }` | `{ ok, available, files, skipped, totalBytes, reason? }` — preview only |
 
 ## Tests
 
 ```bash
-npm test    # node test/rehome.test.mjs && node test/files.test.mjs
+npm test    # rehome + files + environment + move
 ```
 
-43 assertions across two suites, all against synthetic data — no real session or workspace is
+108 assertions across four suites, all against synthetic data — no real session or workspace is
 touched:
 
-- `rehome.test.mjs` (20): frame structure, byte preservation, the header's closed key set and key
+- `rehome.test.mjs` (27): frame structure, byte preservation, the header's closed key set and key
   order, the `projectKey(cwd)` ↔ directory-name invariant, and every refusal condition;
-- `files.test.mjs` (23): path containment (`..`, absolute, symlink), missing files, **no overwrite**
+- `files.test.mjs` (30): path containment (`..`, absolute, symlink), missing files, **no overwrite**
   of an existing target file, `copy` keeps the source, `move` deletes only after a durable copy,
-  nested target directories, directories skipped.
+  nested target directories, directories skipped;
+- `environment.test.mjs` (24): resolving a 0.4 workspace directory from its default environment,
+  rewriting only `environment/change` events, preserving unrelated frames/fields and byte identity
+  when nothing changes;
+- `move.test.mjs` (27): the full `moveSession` orchestration against real temporary logs and a fake
+  Host — log relocation, ownership swap, environment rewrite/append, `drainLive` ordering, the
+  attach-only branch, and refusing a target with no resolvable directory.
 
 ## Known limits
 
@@ -183,11 +210,12 @@ touched:
   Delivering it (`present`) is what makes it durable.
 - A session belongs to exactly one workspace; that is DSH's model, not the plugin's choice.
 - It uses a few package-private entry points (`sessionPersistence.tracker.writers`,
-  `workspaceRegistry.headers`, `replaceHeaderIndex`, the write handle's `header` slot). Each is
+  `workspaceRegistry.headers`, `replaceHeaderIndex`, the write handle's `header`/`drainLive`). Each is
   feature-detected: when it is missing the plugin degrades or aborts instead of half-finishing.
   These may change between DSH rc releases.
-- **Verified against DSH 0.2.1-rc.5** (Windows / Node 24). Other versions are untested.
-- Requires Node ≥ 22.15 for built-in zstd.
+- **Verified against DSH 0.4.0-rc.2** (Windows / Node 24.22.3). This release targets the v3 workspace
+  domain and `environment/change`; `engines.dsh` is `^0.4.0-rc.2`.
+- Requires Node `^24.22.3 || >=26.13.1` (the DSH 0.4 requirement) for built-in zstd.
 
 ## Related plugins
 
